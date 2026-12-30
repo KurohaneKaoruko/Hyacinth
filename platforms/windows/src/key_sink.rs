@@ -14,7 +14,6 @@ use windows_core::{BOOL, Result, implement};
 use crate::engine::Engine;
 use crate::session::Session;
 use crate::{candidate_window, edit, state};
-use ime_core::mode::InputMode;
 
 #[implement(ITfKeyEventSink)]
 pub struct KeySink {
@@ -28,8 +27,11 @@ impl KeySink {
 }
 
 impl ITfKeyEventSink_Impl for KeySink_Impl {
-    fn OnSetFocus(&self, _foreground: BOOL) -> Result<()> {
+    fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
         state::catch(|| {
+            if !foreground.as_bool() {
+                candidate_window::hide(self.session.hwnd.get());
+            }
             self.session.shift_down.set(false);
             self.session.shift_tainted.set(false);
         });
@@ -88,7 +90,13 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
             // 有待落定内容（组字串或上屏文本）就请求异步编辑会话
             let pending = self.session.pending.borrow().preedit.is_some();
             if pending {
-                let _ = edit::request_update(&self.session, &context);
+                if let Err(err) = edit::request_update(&self.session, &context) {
+                    edit::report_failure(err.code());
+                    self.session.pending.take();
+                    state::with_engine(|e| e.clear());
+                    candidate_window::hide(self.session.hwnd.get());
+                    return false;
+                }
             }
             handled
         });
@@ -112,7 +120,15 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
                     self.session.shift_tainted.set(false);
                     was_down && !tainted
                 };
-                if toggle {
+                if toggle
+                    && state::with_engine(|e| {
+                        if e.is_empty() {
+                            e.reload_settings();
+                        }
+                        e.settings.shift_toggle
+                    })
+                    .unwrap_or(false)
+                {
                     self.session.english.set(!self.session.english.get());
                     state::with_engine(|engine| refresh(&self.session, engine));
                 }
@@ -134,6 +150,12 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
 fn wants_key(session: &Session, engine: &mut Engine, vk: u32) -> bool {
     if vk == 0xC0 && ctrl_down() {
         return true;
+    }
+    if session.english.get() && (0x41..=0x5A).contains(&vk) {
+        engine.reload_settings();
+        if !engine.settings.shift_toggle {
+            session.english.set(false);
+        }
     }
     if session.english.get() || ctrl_down() || unsafe { GetKeyState(0x12) < 0 } {
         return false;
@@ -213,30 +235,34 @@ fn handle_key(session: &Session, engine: &mut Engine, _context: &ITfContext, vk:
 
 /// 候选窗刷新（按键路径与编辑会话回调共用）。
 pub fn refresh(session: &Session, engine: &mut Engine) {
-    if engine.is_empty() {
+    if engine.is_empty() || session.english.get() {
         candidate_window::hide(session.hwnd.get());
         return;
     }
-    let mode = engine.settings.mode;
+    let mode = engine.settings.mode.label();
+    let raw = engine.raw.clone();
+    let horizontal = engine.settings.layout == ime_core::settings::Layout::Horizontal;
+    let font = engine.settings.font_size.clamp(14, 24) as i32;
     let (items, page, total) = engine.page_items();
-    let display: Vec<(usize, String)> = items
-        .iter()
-        .enumerate()
-        .map(|(i, (text, _))| (i + 1, text.clone()))
-        .collect();
-    let footer = footer(mode, page, total, session.english.get());
-    let anchor = session.composition_rect();
-    candidate_window::show(&session.hwnd, display, footer, anchor);
+    let words = items.iter().map(|(text, _)| text.clone()).collect();
+    candidate_window::show(
+        &session.hwnd,
+        candidate_window::Candidates {
+            raw,
+            words,
+            horizontal,
+            font,
+            mode,
+            page,
+            total,
+        },
+        session.anchor.get(),
+    );
 }
 
 /// 编辑会话写入完成后重新定位候选窗（此时组字矩形才是最新位置）。
 pub fn reposition_candidates(session: &Session) {
     state::with_engine(|engine| refresh(session, engine));
-}
-
-fn footer(mode: InputMode, page: usize, total: usize, english: bool) -> String {
-    let lang = if english { "英" } else { "中" };
-    format!("[{}] 第 {}/{} 页  {}", mode.label(), page + 1, total, lang)
 }
 
 fn ctrl_down() -> bool {

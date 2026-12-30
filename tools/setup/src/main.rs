@@ -11,6 +11,10 @@
 #![cfg(windows)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod complete;
+mod preferences;
+#[path = "../../../platforms/windows/src/ui.rs"]
+mod ui;
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -26,10 +30,10 @@ use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW, SW_SHOWNORMAL,
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
+    MessageBoxW, SW_SHOWNORMAL,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{Interface, PCWSTR, w};
 
 /// 嵌入的输入法 DLL（由 build-installer.ps1 构建到 target\release，避免与已安装的 DLL 抢锁）。
 const IME_DLL: &[u8] = include_bytes!("../../../target/release/hyacinth_windows.dll");
@@ -88,39 +92,60 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn main() {
+    unsafe {
+        use windows::Win32::UI::HiDpi::*;
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let uninstall = args.iter().any(|a| a == "--uninstall");
-
-    // 非管理员 → 自提升（UAC）后退出当前实例
-    if !is_elevated() {
-        log("非管理员，请求提权…");
-        if !relaunch_elevated() {
-            log("提权被取消");
-            msg_box(
-                "安装需要管理员权限，但提权被取消。\n请右键选择「以管理员身份运行」后重试。",
-                MB_OK | MB_ICONERROR,
-            );
-        }
+    if args.iter().any(|a| a == "--settings") {
+        preferences::open();
         return;
     }
+    let uninstall = args.iter().any(|a| a == "--uninstall");
 
-    let code = if uninstall {
+    let silent = args.iter().any(|a| a == "--silent");
+    if args.iter().any(|a| a == "--repair") {
+        std::process::exit(repair(silent));
+    }
+    let child = args.iter().any(|a| a == "--machine");
+    let code = if !is_elevated() {
+        if child {
+            1
+        } else {
+            relaunch_elevated().unwrap_or_else(|| {
+                if !silent {
+                    msg_box("无法获取安装权限。", MB_OK | MB_ICONERROR);
+                }
+                1
+            })
+        }
+    } else if uninstall {
         uninstall_all()
     } else {
         install_all()
     };
-
-    if code == 0 {
-        println!("\n✔ 操作成功完成。");
-        if !uninstall {
-            println!("  按 Win+空格 或点击任务栏语言「中」图标切换到 Hyacinth。");
+    if code != 0 || child {
+        std::process::exit(code);
+    }
+    if uninstall {
+        if let Err(e) = layout(false) {
+            log(&format!("移除用户配置失败 {e:?}"));
+        }
+    } else {
+        if !enable(silent) {
+            std::process::exit(2);
+        }
+        if !silent
+            && complete::prompt()
+            && let Err(e) = activate()
+        {
+            log(&format!("切换失败 {e:?}"));
+            msg_box(
+                &format!("无法立即切换，请按 Win + 空格选择 Hyacinth。\n{e}"),
+                MB_OK | MB_ICONERROR,
+            );
         }
     }
-    if !args.iter().any(|a| a == "--silent") {
-        println!("\n按回车键退出…");
-        let _ = std::io::stdin().read_line(&mut String::new());
-    }
-    std::process::exit(code);
 }
 
 // —— 安装 ——
@@ -155,7 +180,9 @@ fn install_all() -> i32 {
     let dll_path = install_dir.join("hyacinth_windows.dll");
     let dict_path = install_dir.join("dictionary.bin");
 
-    if let Err(e) = std::fs::write(&dll_path, IME_DLL) {
+    if !std::fs::read(&dll_path).is_ok_and(|bytes| bytes == IME_DLL)
+        && let Err(e) = std::fs::write(&dll_path, IME_DLL)
+    {
         log(&format!("失败：写 DLL: {e}"));
         msg_box(
             &format!("安装失败：写入 DLL 失败\n{e}"),
@@ -163,7 +190,9 @@ fn install_all() -> i32 {
         );
         return 1;
     }
-    if let Err(e) = std::fs::write(&dict_path, DICTIONARY) {
+    if !std::fs::read(&dict_path).is_ok_and(|bytes| bytes == DICTIONARY)
+        && let Err(e) = std::fs::write(&dict_path, DICTIONARY)
+    {
         log(&format!("失败：写词典: {e}"));
         msg_box(
             &format!("安装失败：写入词典失败\n{e}"),
@@ -227,10 +256,6 @@ fn install_all() -> i32 {
     }
     println!("✔ 文本服务已注册");
 
-    // 4) 为当前用户启用语言配置（出现在 Win+空格 列表中；不改变当前激活的输入法）
-    enable_profile_for_current_user();
-    log("语言配置已启用");
-
     // 5) 卸载入口（控制面板「应用和功能」）
     let setup_in_dir = install_dir.join("hyacinth-setup.exe");
     if let Err(err) = std::env::current_exe().and_then(|exe| std::fs::copy(exe, &setup_in_dir)) {
@@ -260,23 +285,11 @@ fn install_all() -> i32 {
     set_reg_dword(&uninstall_key, "NoRepair", 1);
     log("卸载入口已创建");
 
-    // 6) 询问是否设为当前输入法（默认不打扰——既有输入法不受影响，Win+空格 可随时切换）
-    let set_current = msg_box(
-        "✔ Hyacinth 安装完成！\n\n按 Win+空格 可随时在输入法间切换（搜狗等原输入法不受影响）。\n\n是否现在将输入切换为 Hyacinth？",
-        MB_YESNO | MB_ICONQUESTION,
-    ) == IDYES;
-
-    if set_current {
-        activate_profile_for_current_user();
-        log("已激活为当前输入法（用户选择）");
+    if let Err(e) = shortcut(Some(&setup_in_dir)) {
+        log(&format!("创建设置快捷方式失败 {e:?}"));
         msg_box(
-            "已切换到 Hyacinth。打开任意输入框（如记事本），直接打拼音即可：\n\n  • nihao → 候选窗数字选词，空格上屏\n  • 回车上屏原文，Esc 取消，Shift 切中英，Ctrl+` 切模式",
-            MB_OK | MB_ICONINFORMATION,
-        );
-    } else {
-        msg_box(
-            "已保留你当前的输入法。需要时按 Win+空格 切换到 Hyacinth 即可。",
-            MB_OK | MB_ICONINFORMATION,
+            "无法创建开始菜单快捷方式，请使用 --settings 打开设置。",
+            MB_OK | MB_ICONERROR,
         );
     }
     if let Ok(entries) = std::fs::read_dir(&base_dir) {
@@ -305,6 +318,9 @@ fn remove_payload(dir: &std::path::Path) {
             && err.kind() != std::io::ErrorKind::NotFound
         {
             log(&format!("无法删除 {name}: {err}"));
+            if name == "hyacinth_windows.dll" {
+                return;
+            }
         }
     }
     let _ = std::fs::remove_dir(dir);
@@ -324,10 +340,7 @@ fn uninstall_all() -> i32 {
                 .join("hyacinth_windows.dll")
         });
 
-    // 移除语言配置（对当前用户）
-    disable_profile_for_current_user();
-    log("语言配置已禁用");
-
+    let _ = shortcut(None);
     // 移除卸载入口
     unsafe {
         let _ = reg_delete_tree(
@@ -370,35 +383,116 @@ fn uninstall_all() -> i32 {
 
 // —— TSF 语言配置 ——
 
-/// 仅启用（出现在切换列表），不改变当前激活的输入法。
-fn enable_profile_for_current_user() {
-    set_profile_enabled(true, false);
-}
-
-fn disable_profile_for_current_user() {
-    set_profile_enabled(false, false);
-}
-
-/// 激活为当前输入法（用户在弹窗中选择「是」时调用）。
-fn activate_profile_for_current_user() {
-    set_profile_enabled(true, true);
-}
-
-fn set_profile_enabled(enable: bool, activate: bool) {
+fn with_com(f: impl FnOnce() -> windows_core::Result<()>) -> windows_core::Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if let Ok(profiles) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
-            &CLSID_TF_InputProcessorProfiles,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) {
-            let _ = profiles.EnableLanguageProfile(&TIP_CLSID, LANGID_ZH_CN, &PROFILE_GUID, enable);
-            if activate {
-                let _ = profiles.ActivateLanguageProfile(&TIP_CLSID, LANGID_ZH_CN, &PROFILE_GUID);
-            }
-        }
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = f();
         windows::Win32::System::Com::CoUninitialize();
+        result
     }
+}
+fn shortcut(exe: Option<&std::path::Path>) -> windows_core::Result<()> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    with_com(|| unsafe {
+        let dir = SHGetKnownFolderPath(&FOLDERID_CommonPrograms, KF_FLAG_DEFAULT, None)?;
+        let path = PathBuf::from(dir.to_string().unwrap_or_default()).join("Hyacinth 设置.lnk");
+        CoTaskMemFree(Some(dir.0.cast()));
+        if let Some(exe) = exe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(wide(&exe.to_string_lossy()).as_ptr()))?;
+            link.SetArguments(w!("--settings"))?;
+            link.cast::<IPersistFile>()?
+                .Save(PCWSTR(wide(&path.to_string_lossy()).as_ptr()), true)?;
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    })
+}
+fn layout(enable: bool) -> windows_core::Result<()> {
+    use windows::Win32::System::LibraryLoader::*;
+    let name = wide(&format!(
+        "0x{LANGID_ZH_CN:04X}:{TIP_CLSID_STR}{{{PROFILE_GUID:?}}}"
+    ));
+    unsafe {
+        let lib = LoadLibraryExW(w!("input.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let ok = GetProcAddress(lib, windows_core::s!("InstallLayoutOrTip")).is_some_and(|addr| {
+            let install: unsafe extern "system" fn(PCWSTR, u32) -> windows_core::BOOL =
+                std::mem::transmute(addr);
+            const ILOT_UNINSTALL: u32 = 1;
+            install(
+                PCWSTR(name.as_ptr()),
+                if enable { 0 } else { ILOT_UNINSTALL },
+            )
+            .as_bool()
+        });
+        let _ = windows::Win32::Foundation::FreeLibrary(lib);
+        if !ok {
+            return Err(windows_core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "InstallLayoutOrTip",
+            ));
+        }
+    }
+    Ok(())
+}
+fn profiles() -> windows_core::Result<ITfInputProcessorProfiles> {
+    unsafe { CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER) }
+}
+fn enable(silent: bool) -> bool {
+    let result = with_com(|| unsafe {
+        let p = profiles()?;
+        layout(true)?;
+        p.EnableLanguageProfile(&TIP_CLSID, LANGID_ZH_CN, &PROFILE_GUID, true)?;
+        if !p
+            .IsEnabledLanguageProfile(&TIP_CLSID, LANGID_ZH_CN, &PROFILE_GUID)?
+            .as_bool()
+        {
+            return Err(windows_core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "Windows 未启用语言配置",
+            ));
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        log(&format!("启用失败 {e:?}"));
+        if !silent {
+            msg_box(
+                &format!("Hyacinth 未能启用，请重新安装或在设置中点击「修复输入法」。\n{e}"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        return false;
+    }
+    log("已验证 Hyacinth 用户语言配置启用");
+    true
+}
+fn repair(silent: bool) -> i32 {
+    if !enable(silent) {
+        return 2;
+    }
+    if !silent {
+        msg_box("已启用 Hyacinth，请按 Win + 空格切换。", MB_OK);
+    }
+    0
+}
+fn activate() -> windows_core::Result<()> {
+    use windows::Win32::UI::TextServices::*;
+    with_com(|| unsafe {
+        profiles()?
+            .cast::<ITfInputProcessorProfileMgr>()?
+            .ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                LANGID_ZH_CN,
+                &TIP_CLSID,
+                &PROFILE_GUID,
+                Default::default(),
+                TF_IPPMF_FORSESSION
+                    | TF_IPPMF_ENABLEPROFILE
+                    | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+            )
+    })
 }
 
 // —— 注册表辅助 ——
@@ -486,14 +580,14 @@ fn is_elevated() -> bool {
     }
 }
 
-/// 以管理员身份重启自身（UAC），成功返回 true（父进程应随即退出）。
-fn relaunch_elevated() -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => return false,
+/// 子进程只做机器级安装，返回后由发起安装的用户启用配置。
+fn relaunch_elevated() -> Option<i32> {
+    let exe = std::env::current_exe().ok()?;
+    let params = if std::env::args().any(|a| a == "--uninstall") {
+        "--machine --uninstall"
+    } else {
+        "--machine"
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let params = args.join(" ");
     // 宽字符串缓冲区必须存活到 ShellExecuteExW 调用之后：
     // SHELLEXECUTEINFOW 只存裸指针，把临时 Vec 的指针存进结构体会变成悬垂指针。
     let exe_w = wide(&exe.to_string_lossy());
@@ -502,13 +596,21 @@ fn relaunch_elevated() -> bool {
     unsafe {
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: windows::Win32::UI::Shell::SEE_MASK_DEFAULT,
+            fMask: windows::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS,
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(exe_w.as_ptr()),
             lpParameters: PCWSTR(params_w.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        ShellExecuteExW(&mut sei).is_ok()
+        use windows::Win32::System::Threading::*;
+        ShellExecuteExW(&mut sei).ok()?;
+        let mut code = 1;
+        if WaitForSingleObject(sei.hProcess, INFINITE) == windows::Win32::Foundation::WAIT_OBJECT_0
+        {
+            let _ = GetExitCodeProcess(sei.hProcess, &mut code);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(sei.hProcess);
+        Some(code as i32)
     }
 }

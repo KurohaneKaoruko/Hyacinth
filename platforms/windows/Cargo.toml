@@ -1,6 +1,6 @@
 [package]
 name = "hyacinth-windows"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 description = "Hyacinth Windows 前端：TSF 文本服务 + 候选窗"
 

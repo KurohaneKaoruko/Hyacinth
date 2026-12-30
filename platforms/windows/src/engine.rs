@@ -48,7 +48,7 @@ impl Engine {
         None
     }
 
-    /// 加载引擎；词典缺失时返回 None（前端退化为纯原文上屏）。
+    /// 加载引擎；词典缺失时返回 None（前端报告激活失败）。
     pub fn load() -> Option<Self> {
         let path = Self::dict_path()?;
         let dict = Dict::open(path).ok()?;
@@ -80,7 +80,20 @@ impl Engine {
         f(&mut composer)
     }
 
+    /// 新一轮组字开始时应用设置，不打断正在选择的候选。
+    pub fn reload_settings(&mut self) {
+        if let Ok(settings) = self.store.load()
+            && self.settings != settings
+        {
+            self.settings = settings;
+            self.page = 0;
+            self.candidates = None;
+        }
+    }
     pub fn push(&mut self, c: char) {
+        if self.raw.is_empty() {
+            self.reload_settings();
+        }
         self.raw.push(c);
         self.page = 0;
         self.candidates = None;
@@ -113,6 +126,7 @@ impl Engine {
 
     /// Ctrl+` 循环切换模式并持久化。
     pub fn cycle_mode(&mut self) -> InputMode {
+        self.reload_settings();
         self.settings.mode = self.settings.mode.next();
         self.clear();
         let _ = self.store.save(&self.settings);

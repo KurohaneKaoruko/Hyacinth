@@ -14,8 +14,11 @@ thread_local! {
 }
 
 /// 初始化（或重置）本线程的引擎。
-pub fn init_engine() {
-    ENGINE.with(|slot| *slot.borrow_mut() = Engine::load());
+pub fn init_engine() -> bool {
+    let engine = Engine::load();
+    let ok = engine.is_some();
+    ENGINE.with(|slot| *slot.borrow_mut() = engine);
+    ok
 }
 
 /// 卸载引擎。

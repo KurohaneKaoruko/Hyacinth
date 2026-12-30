@@ -22,12 +22,21 @@
 | 中英文切换 | 单击 Shift |
 | 循环切换全拼、双拼、五笔 86 | Ctrl + 反引号 |
 
-全拼支持整句解码。首次激活时生成 `%APPDATA%\Hyacinth\config.toml`，修改后重新激活输入法。候选每页 1–9 项。
+## 设置与修复
+
+在开始菜单搜索 **Hyacinth 设置**，或运行 `./dist/Hyacinth-Setup.exe --settings`。选择「候选排列 → 横向排列」后保存，下一轮输入生效。默认竖排，横排空间不足时自动换行。设置页还可以选择全拼、双拼或五笔，调整双拼方案、每页候选数（1–9）、字号（14–24），以及是否用 Shift 切换中英文。
+
+升级后请重新打开仍在使用旧版的应用。若 Win + 空格 列表中没有 Hyacinth，点击设置页的「修复输入法」，或运行 `./dist/Hyacinth-Setup.exe --repair`，再切换到 Hyacinth 并输入 `nihao`，按空格确认。安装与运行错误分别记录在 `%TEMP%\hyacinth-setup.log` 和 `%TEMP%\hyacinth-debug.log`。
+
+配置文件位于 `%APPDATA%\Hyacinth\config.toml`。旧配置缺少的字段使用默认值。
 
 ~~~toml
 mode = "quanpin"  # quanpin / shuangpin / wubi
 scheme = "flypy"  # flypy / ziranma / mspy
 page_size = 9
+layout = "vertical" # vertical / horizontal
+font_size = 17
+shift_toggle = true
 ~~~
 
 ## 开发

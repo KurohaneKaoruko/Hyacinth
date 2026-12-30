@@ -18,6 +18,7 @@ pub struct Session {
     pub tid: Cell<u32>,
     /// 候选窗句柄。
     pub hwnd: Cell<isize>,
+    pub anchor: Cell<Option<RECT>>,
     /// 英文直通模式。
     pub english: Cell<bool>,
     /// Shift 单击判定。
@@ -39,6 +40,7 @@ impl Session {
         Self {
             tid: Cell::new(0),
             hwnd: Cell::new(0),
+            anchor: Cell::new(None),
             english: Cell::new(false),
 
             shift_down: Cell::new(false),
@@ -69,16 +71,16 @@ impl Session {
     }
 
     /// 组字区间矩形（候选窗锚定）。
-    pub fn composition_rect(&self) -> Option<RECT> {
+    pub fn composition_rect(&self, ec: u32) -> Option<RECT> {
         let view = self.view.borrow().as_ref()?.clone();
         let composition = self.composition.borrow().as_ref()?.clone();
         let range = unsafe { composition.GetRange() }.ok()?;
         let mut rect = RECT::default();
         let mut clipped = BOOL::default();
         unsafe {
-            view.GetTextExt(0, &range, &mut rect, &mut clipped).ok()?;
+            view.GetTextExt(ec, &range, &mut rect, &mut clipped).ok()?;
         }
-        Some(rect)
+        (!clipped.as_bool() && rect.bottom > rect.top).then_some(rect)
     }
 }
 

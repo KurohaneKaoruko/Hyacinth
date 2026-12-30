@@ -12,6 +12,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::mode::{InputMode, ShuangpinScheme};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
 /// 用户配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,6 +30,9 @@ pub struct Settings {
     pub scheme: ShuangpinScheme,
     /// 候选窗每页候选数。
     pub page_size: u32,
+    pub layout: Layout,
+    pub font_size: u32,
+    pub shift_toggle: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +41,9 @@ impl Default for Settings {
             mode: InputMode::Quanpin,
             scheme: ShuangpinScheme::Flypy,
             page_size: 9,
+            layout: Layout::Vertical,
+            font_size: 17,
+            shift_toggle: true,
         }
     }
 }
@@ -187,6 +201,19 @@ mod tests {
         d
     }
 
+    #[test]
+    fn legacy_and_horizontal_settings() {
+        let store = ConfigStore::at(temp_dir("layout"));
+        std::fs::write(store.path(), "page_size = 5").unwrap();
+        let mut s = store.load().unwrap();
+        assert_eq!(s.layout, Layout::Vertical);
+        assert_eq!(s.page_size, 5);
+        s.layout = Layout::Horizontal;
+        s.font_size = 21;
+        s.shift_toggle = false;
+        store.save(&s).unwrap();
+        assert_eq!(store.load().unwrap(), s);
+    }
     #[test]
     fn 首次启动_默认值并落盘() {
         let dir = temp_dir("init");

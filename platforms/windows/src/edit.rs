@@ -28,12 +28,16 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             composition::apply(&self.session, &self.context, ec)?;
             // 组字矩形此刻才反映最新位置：重新锚定候选窗
+            self.session.anchor.set(self.session.composition_rect(ec));
             crate::key_sink::reposition_candidates(&self.session);
-            Ok(())
+            Ok::<(), windows_core::Error>(())
         }));
         match result {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => {
+                report_failure(e.code());
+                Err(e)
+            }
             Err(_) => {
                 log_panic("编辑会话回调 panic（已拦截）");
                 Err(windows_core::Error::from_hresult(windows_core::HRESULT(-1)))
@@ -71,5 +75,21 @@ fn log_panic(msg: &str) {
     #[cfg(not(debug_assertions))]
     {
         let _ = msg;
+    }
+}
+
+pub fn report_failure(code: windows_core::HRESULT) {
+    report_error("edit", code);
+}
+pub fn report_error(stage: &str, code: windows_core::HRESULT) {
+    use std::io::Write;
+    thread_local! {static LOGGED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+    if !LOGGED.with(|flag| flag.replace(true))
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::env::temp_dir().join("hyacinth-debug.log"))
+    {
+        let _ = writeln!(f, "TSF {stage} failed: {code:?}");
     }
 }

@@ -28,12 +28,15 @@ use crate::{LANGID_ZH_CN, PROFILE_GUID, TIP_CLSID, TIP_CLSID_STR};
 /// 除「键盘类 TIP」外还需声明的运行环境能力；缺了会被现代输入切换器过滤。
 const CATEGORIES: &[GUID] = &[
     GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+];
+// 清除旧版本声明但未实现的能力。
+const LEGACY: &[GUID] = &[
     GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
     GUID_TFCAT_TIPCAP_SECUREMODE,
     GUID_TFCAT_TIPCAP_COMLESS,
     GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
-    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
     GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
 ];
 
@@ -157,6 +160,9 @@ fn register_profile() -> bool {
         ) else {
             return false;
         };
+        for catid in LEGACY {
+            let _ = category.UnregisterCategory(&TIP_CLSID, catid, &TIP_CLSID);
+        }
         for catid in CATEGORIES {
             if category
                 .RegisterCategory(&TIP_CLSID, catid, &TIP_CLSID)
